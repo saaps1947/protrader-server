@@ -40,7 +40,7 @@ import builtins as _builtins, collections as _collections
 # /health support (Oct 23): keep the last few hundred IMPORTANT log lines in
 # memory so /health can show them without anyone digging through Render logs.
 # Only lines with these markers are kept; no tokens are ever printed by them.
-SERVER_BUILD = "2026-11-19-v4"
+SERVER_BUILD = "2026-11-20-v1"
 _SERVER_STARTED = time.time()
 _LOG_RING = _collections.deque(maxlen=300)
 _LOG_KEYS = ("[Push]", "[Watchdog]", "[Premium-SLOW]", "[Premium] via ", "MARKET-SLOW", "Errno", "failed", "\u274c", "429", "[KiteCreds]",
@@ -712,6 +712,11 @@ def _compute_strike_steps(csv):
     # corporate-action-adjusted strikes in the list. Now: the LARGEST standard gap that at least
     # 70 % of the strikes near the middle of the chain are multiples of.
     CAND = (0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000)
+    def coverage(listed, med, cnd, lo, hi, n=6):
+        # share of the 13 grid points nearest the middle of the chain (step cnd) that are really listed
+        c = round(med / cnd) * cnd
+        pts = [round(c + i * cnd, 2) for i in range(-n, n + 1) if lo - 1e-6 <= c + i * cnd <= hi + 1e-6]
+        return (sum(1 for x in pts if x in listed) / len(pts)) if len(pts) >= 5 else 0
     def gap_of(ks):
         ks = sorted(ks)
         if len(ks) < 4: return None
@@ -720,6 +725,15 @@ def _compute_strike_steps(csv):
         best = None
         for cnd in CAND:
             if sum(1 for k in near if abs(k / cnd - round(k / cnd)) < 1e-6) >= 0.7 * len(near): best = cnd
+        # Nov 20 (live): INFY still came out 2 and ONGC 0.5 (signals named 1118 CE / 223.5 PE, which
+        # don't exist). Adjusted strikes (1094, 1114…) sit beside the normal 20-grid, so "most strikes are
+        # multiples of 2" was true but most multiples of 2 are not listed. Check the grid is really
+        # listed near the middle; if not, take the smallest larger gap whose grid is.
+        listed = {round(k, 2) for k in ks}
+        if best and coverage(listed, med, best, ks[0], ks[-1]) < 0.5:
+            for cnd in CAND:
+                if cnd > best and coverage(listed, med, cnd, ks[0], ks[-1]) >= 0.75:
+                    best = cnd; break
         return best
     out = {}
     for name, exps in by.items():
@@ -3943,7 +3957,13 @@ def get_oi(sym, key, token, spot=0):
         min_oi_threshold = 100_000 if is_expiry_today else 500_000
         if ce_oi < min_oi_threshold or pe_oi < min_oi_threshold:
             stale = CACHE.get_val(cache_key)
-            if stale and stale.get("ce_oi",0) >= min_oi_threshold:
+            # Nov 20 (live): BRITANNIA OI never refreshed all day. This used to return the stale copy
+            # whenever ONE side was low and the stale CE side was fine, so a stock whose PE OI is
+            # normally below the threshold froze on its first result (no disk save, so it aged to
+            # 6+ h). Fall back only if the stale copy was good on BOTH sides and is < 15 min old.
+            _stale_age = CACHE.age(cache_key) or 0
+            if (stale and stale.get("ce_oi",0) >= min_oi_threshold
+                    and stale.get("pe_oi",0) >= min_oi_threshold and _stale_age < 900):
                 print(f"[OI] {sym}: suspiciously low OI ({ce_oi}/{pe_oi}) — using stale cache")
                 return stale
             # No good stale either — return current (better than nothing)
@@ -6843,7 +6863,7 @@ def _bg_stock_oi_extended():
             if not nse_open:
                 time.sleep(300); continue
             prices  = CACHE.get_val("all_prices") or {}
-            fetched = 0
+            fetched = 0; _cyc_t0 = time.time()
             for sym in sorted(OI_STOCKS_EXT):
                 try:
                     result = get_oi(sym, key, token, prices.get(sym,{}).get("px",0))
@@ -6854,8 +6874,12 @@ def _bg_stock_oi_extended():
                 except Exception as e:
                     print(f"[ExtOI ❌] {sym}: {e}")
                     time.sleep(3)
-            print(f"[ExtOI] Cycle done — {fetched}/{len(OI_STOCKS_EXT)}. Sleeping 15min.")
-            time.sleep(900)
+            # Nov 20: a 15-min sleep AFTER a 2–3 min loop refreshed each symbol only every ~18 min, so the
+            # last ones in the list (TECHM, TITAN, TRENT, ULTRACEMCO…) always showed > 15 min old.
+            # Start a new cycle 12 min after the previous one STARTED.
+            _cyc = time.time() - _cyc_t0
+            print(f"[ExtOI] Cycle done — {fetched}/{len(OI_STOCKS_EXT)} in {_cyc:.0f}s. Next cycle in {max(60, 720 - _cyc)/60:.1f}min.")
+            time.sleep(max(60, 720 - _cyc))
         except Exception as e:
             print(f"[ExtOI] Error: {e}")
             time.sleep(120)
