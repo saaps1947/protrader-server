@@ -40,11 +40,11 @@ import builtins as _builtins, collections as _collections
 # /health support (Oct 23): keep the last few hundred IMPORTANT log lines in
 # memory so /health can show them without anyone digging through Render logs.
 # Only lines with these markers are kept; no tokens are ever printed by them.
-SERVER_BUILD = "2026-11-20-v1"
+SERVER_BUILD = "2026-11-30-v1"
 _SERVER_STARTED = time.time()
 _LOG_RING = _collections.deque(maxlen=300)
 _LOG_KEYS = ("[Push]", "[Watchdog]", "[Premium-SLOW]", "[Premium] via ", "MARKET-SLOW", "Errno", "failed", "\u274c", "429", "[KiteCreds]",
-             "Duplicate", "Auth failed", "token expired", "[StockOI] Cycle", "[ExtOI] Cycle")
+             "Duplicate", "Auth failed", "token expired", "[StockOI] Cycle", "[ExtOI] Cycle", "[StrikeSteps]")
 _HEALTH = {"market_build_sec": None, "market_built_at": None, "signals_in": 0}
 # Nov 17 (eve): on Render the background loops (watchdog, StockOI…) run in a DIFFERENT process
 # from the one answering /health, so their log lines and push results were invisible (the 15:40
@@ -735,6 +735,19 @@ def _compute_strike_steps(csv):
                 if cnd > best and coverage(listed, med, cnd, ks[0], ks[-1]) >= 0.75:
                     best = cnd; break
         return best
+    def grid_pick(ks):
+        # Nov 23-30 (live): COALINDIA came out 0.25 — every expiry failed gap_of (dividend-adjusted
+        # .25/.75 strikes beside the normal grid), so the "most common adjacent difference" fallback
+        # picked a gap that isn't a real grid. Pick the SMALLEST standard gap whose grid near the
+        # middle is >= 75 % listed; else the gap with the best coverage.
+        ks = sorted(ks)
+        if len(ks) < 4: return None, 0
+        med = ks[len(ks) // 2]; listed = {round(k, 2) for k in ks}
+        cov = [(cnd, coverage(listed, med, cnd, ks[0], ks[-1])) for cnd in CAND]
+        for cnd, cv in cov:
+            if cv >= 0.75: return cnd, cv
+        cnd, cv = max(cov, key=lambda x: (x[1], x[0]))
+        return (cnd, cv) if cv > 0 else (None, 0)
     out = {}
     for name, exps in by.items():
         # vote across expiries: later expiries are listed after any corporate action, so they are clean
@@ -743,10 +756,20 @@ def _compute_strike_steps(csv):
             cnt = Counter(votes); top = max(cnt.values())
             best = [g for g in reversed(votes) if cnt[g] == top][0]
         else:
-            ks = sorted(exps[min(exps)])
-            if len(ks) < 4: continue
-            diffs = Counter(round(b - a, 2) for a, b in zip(ks, ks[1:]) if b > a)
-            top = max(diffs.values()); best = min(d for d, n in diffs.items() if n == top)
+            best, _cv = grid_pick(exps[min(exps)])
+            if not best: continue
+        # Final check against the NEAREST expiry (the one signals trade): the chosen grid must really
+        # be listed near the money, and a stock above Rs 100 never has a sub-rupee gap.
+        ks = sorted(exps[min(exps)])
+        if len(ks) >= 4:
+            med = ks[len(ks) // 2]; listed = {round(k, 2) for k in ks}
+            if coverage(listed, med, best, ks[0], ks[-1]) < 0.5 or (best < 1 and med > 100):
+                alt, _cv = grid_pick(ks)
+                if alt and med > 100 and alt < 1:
+                    alt = next((c for c in CAND if c >= 1 and coverage(listed, med, c, ks[0], ks[-1]) >= 0.5), None)
+                if alt and alt != best:
+                    print(f"[StrikeSteps] {name}: gap {best} not listed near the money — using {alt}")
+                    best = alt
         out[name] = int(best) if float(best).is_integer() else best
     return out
 
@@ -7065,6 +7088,21 @@ def _wd_check():
                 saved = t.strftime("%d %b %H:%M"); kite_today = t.date() == now.date() and t.hour * 60 + t.minute >= 6 * 60
         except Exception as e:
             st["kite_check_error"] = str(e)[:80]
+    # Nov 23-30 (audit): the phone re-sends its stored token, so updated_at looks like "today" even
+    # when Zerodha rejects it all day (24 Nov). Count auth failures in the shared log (last 5 min).
+    auth_fail = None
+    try:
+        tail = _shared_tail("log", 400) or list(_LOG_RING)
+        cut = (now - timedelta(minutes=5)).strftime("%H:%M:%S"); nowhm = now.strftime("%H:%M:%S")
+        auth_fail = sum(1 for l in tail if cut <= l[:8] <= nowhm and
+                        ("Auth failed" in l or "token expired" in l or "auth failed 401/403" in l))
+    except Exception:
+        pass
+    st["kite_auth_failures_5m"] = auth_fail
+    _was = _WD.get("auth_rejected", False)
+    rejected = auth_fail is not None and (auth_fail >= 10 or (_was and auth_fail >= 3))
+    _WD["auth_rejected"] = rejected
+    if rejected: kite_today = False
     st["zerodha_logged_in_today"] = kite_today; st["zerodha_token_saved"] = saved
     # Worker
     age = _worker_ping_age()
@@ -7092,7 +7130,9 @@ def _wd_check():
     if not VAPID_PRIVATE_KEY: problems.append("Notifications are not configured on the server (VAPID key missing)")
     if st.get("devices_registered") == 0: problems.append("No phone is registered for notifications — open the app from the Home Screen icon")
     if st["market_hours"]:
-        if not kite_today and mins >= 560:
+        if rejected:
+            problems.append("Zerodha is rejecting the saved token (repeated auth failures) — open PRO Trader and log in again; prices, OI and premiums are failing until then")
+        elif not kite_today and mins >= 560:
             problems.append("Zerodha is not logged in today — open PRO Trader and log in; nothing can be scanned until then")
         if age is None or age > 12 * 60:
             problems.append("Background scanner (worker) is not running" + (f" — last seen {round(age/60)} min ago" if age else " — never seen since the server started"))
