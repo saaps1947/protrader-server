@@ -40,7 +40,7 @@ import builtins as _builtins, collections as _collections
 # /health support (Oct 23): keep the last few hundred IMPORTANT log lines in
 # memory so /health can show them without anyone digging through Render logs.
 # Only lines with these markers are kept; no tokens are ever printed by them.
-SERVER_BUILD = "2026-11-30-v1"
+SERVER_BUILD = "2026-12-03-v1"
 _SERVER_STARTED = time.time()
 _LOG_RING = _collections.deque(maxlen=300)
 _LOG_KEYS = ("[Push]", "[Watchdog]", "[Premium-SLOW]", "[Premium] via ", "MARKET-SLOW", "Errno", "failed", "\u274c", "429", "[KiteCreds]",
@@ -7094,6 +7094,12 @@ def _wd_check():
     try:
         tail = _shared_tail("log", 400) or list(_LOG_RING)
         cut = (now - timedelta(minutes=5)).strftime("%H:%M:%S"); nowhm = now.strftime("%H:%M:%S")
+        # Dec 3 (audit): failures logged BEFORE the current token appeared (pre-login 401s) don't
+        # count — on 2 and 3 Dec they raised a stale "Zerodha is rejecting" alert after an on-time login.
+        _tv = (_WD.get("tok_seen") or {}).values()
+        if _tv:
+            _tok_hms = datetime.fromtimestamp(max(_tv), IST).strftime("%H:%M:%S")
+            if _tok_hms > cut and _tok_hms <= nowhm: cut = _tok_hms
         auth_fail = sum(1 for l in tail if cut <= l[:8] <= nowhm and
                         ("Auth failed" in l or "token expired" in l or "auth failed 401/403" in l))
     except Exception:
